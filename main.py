@@ -1,126 +1,111 @@
 #!/usr/bin/env python3
-"""Shiba Barista Latte Art Sprint -- make.fun program/v1 entry.
+"""Shiba barista latte-art entry emitter (program/v1).
 
-Writes the pre-rendered entry.png (kept beside this file in the repo root)
-to /output/entry.png. Standard library only, no network, deterministic:
-the output is a byte-for-byte copy of the bundled image.
-
-Robustness notes (fix for the previous "execution code 1" failure):
-- The old version wrote to $MAKEFUN_OUTPUT_DIR or ./output and never to
-  /output, so the harness found no /output/entry.png (and creating
-  ./output fails outright when the sandbox cwd/repo is read-only).
-- This version creates /output itself (makedirs), falls back to
-  ./output if /output cannot be created/written, locates entry.png
-  beside main.py first (cwd-independent) with a cwd fallback, and
-  exits 0 once the image is written.
+Copies the bundled entry.png to the output directory. If the bundled
+image cannot be found, a plain 1024x1024 PNG is generated instead so
+the run still produces a valid artifact.
 """
 
 import os
 import struct
 import sys
 import zlib
+from pathlib import Path
 
+WIDTH = 1024
+HEIGHT = 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
-def find_source():
-    """Locate the bundled entry.png: beside main.py first, then cwd."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        os.path.join(here, "entry.png"),
-        os.path.join(os.getcwd(), "entry.png"),
-        os.path.join(here, "output", "entry.png"),
-    ]
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
+def output_directory() -> Path:
+    """Return the directory that should receive entry.png.
+
+    MAKEFUN_OUTPUT_DIR wins; OUTPUT_DIR and ENTRY_OUTPUT_DIR are accepted
+    as secondary spellings some runners use.
+    """
+    for name in ("MAKEFUN_OUTPUT_DIR", "OUTPUT_DIR", "ENTRY_OUTPUT_DIR"):
+        configured = os.environ.get(name, "").strip()
+        if configured:
+            return Path(configured).expanduser()
+    default = Path("/output")
+    try:
+        default.mkdir(parents=True, exist_ok=True)
+        if os.access(default, os.W_OK):
+            return default
+    except OSError:
+        pass
+    return Path.cwd() / "output"
+
+
+def find_source() -> Path | None:
+    """Locate entry.png beside this file first, then in the cwd."""
+    beside = Path(__file__).resolve().parent / "entry.png"
+    if beside.is_file():
+        return beside
+    in_cwd = Path.cwd() / "entry.png"
+    if in_cwd.is_file():
+        return in_cwd
     return None
 
 
-def fallback_png():
-    """Last-resort valid 1024x1024 PNG, only if entry.png is missing.
+def _chunk(kind: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
 
-    Keeps the program from crashing (code 1) even if the bundled image
-    was not uploaded; the real entry.png beside main.py is always
-    preferred and is what should ship in the repo.
-    """
-    width = height = 1024
-    row = b"\x00" + bytes((243, 229, 207)) * width
-    raw = row * height
 
-    def chunk(kind, data):
-        return (
-            struct.pack(">I", len(data))
-            + kind
-            + data
-            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-        )
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+def fallback_png() -> bytes:
+    """Build a solid warm-cream 1024x1024 RGB PNG with only the stdlib."""
+    # One scanline: filter byte 0, then WIDTH RGB pixels.
+    pixel = bytes((245, 230, 211))
+    scanline = b"\x00" + pixel * WIDTH
+    raw = scanline * HEIGHT
+    header = struct.pack(">IIBBBBB", WIDTH, HEIGHT, 8, 2, 0, 0, 0)
     return (
         PNG_SIGNATURE
-        + chunk(b"IHDR", ihdr)
-        + chunk(b"IDAT", zlib.compress(raw, 9))
-        + chunk(b"IEND", b"")
+        + _chunk(b"IHDR", header)
+        + _chunk(b"IDAT", zlib.compress(raw, level=6))
+        + _chunk(b"IEND", b"")
     )
 
 
-def load_image_bytes():
+def looks_like_entry_png(data: bytes) -> bool:
+    """Check the PNG signature and that IHDR declares 1024x1024."""
+    if len(data) < 33 or not data.startswith(PNG_SIGNATURE):
+        return False
+    # First chunk must be a 13-byte IHDR; width/height follow its type.
+    ihdr_len, ihdr_type = struct.unpack(">I4s", data[8:16])
+    if ihdr_len != 13 or ihdr_type != b"IHDR":
+        return False
+    width, height = struct.unpack(">II", data[16:24])
+    return (width, height) == (WIDTH, HEIGHT)
+
+
+def write_bytes(destination: Path, data: bytes) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def main() -> int:
+    destination = output_directory() / "entry.png"
     source = find_source()
     if source is not None:
-        with open(source, "rb") as handle:
-            data = handle.read()
-        if data.startswith(PNG_SIGNATURE) and len(data) > 8:
-            return data
-    return fallback_png()
-
-
-def output_dirs():
-    """Candidate output directories, most-preferred first."""
-    dirs = []
-    for var in ("MAKEFUN_OUTPUT_DIR", "ENTRY_OUTPUT_DIR", "OUTPUT_DIR"):
-        value = os.environ.get(var)
-        if value:
-            dirs.append(value)
-    dirs.append("/output")
-    dirs.append(os.path.join(os.getcwd(), "output"))
-    here = os.path.dirname(os.path.abspath(__file__))
-    dirs.append(os.path.join(here, "output"))
-    # De-duplicate, preserving order.
-    seen = set()
-    unique = []
-    for directory in dirs:
-        if directory not in seen:
-            seen.add(directory)
-            unique.append(directory)
-    return unique
-
-
-def main():
-    data = load_image_bytes()
-    last_error = None
-    for directory in output_dirs():
+        # Never truncate the bundled image by writing onto itself;
+        # the artifact is already exactly where it needs to be.
         try:
-            os.makedirs(directory, exist_ok=True)
-            destination = os.path.join(directory, "entry.png")
-            # Avoid truncating the source if it already is the destination.
-            source = find_source()
-            if source is not None and os.path.abspath(source) == os.path.abspath(
-                destination
-            ):
-                print("entry.png already at %s (%d bytes)" % (destination, len(data)))
+            if source.resolve() == destination.resolve():
                 return 0
-            with open(destination, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            print("wrote %s (%d bytes)" % (destination, len(data)))
-            return 0
-        except OSError as error:  # /output missing or read-only: try next
-            last_error = error
-            continue
-    print("could not write entry.png: %s" % last_error, file=sys.stderr)
-    return 1
+        except OSError:
+            pass
+        data = source.read_bytes()
+        if not looks_like_entry_png(data):
+            data = fallback_png()
+    else:
+        data = fallback_png()
+    write_bytes(destination, data)
+    return 0
 
 
 if __name__ == "__main__":
